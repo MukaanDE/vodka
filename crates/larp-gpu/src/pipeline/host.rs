@@ -619,6 +619,8 @@ pub(crate) struct Stage {
 /// A stage's bundle of promoted table SRVs or UAVs: one root descriptor table
 /// of `count` views in consecutive registers.
 pub(crate) struct BundlePlan {
+    /// True only when the original binding order covers 0..count exactly.
+    pub(crate) sequential: bool,
     /// Our root parameter.
     pub(crate) param: u32,
     /// The descriptors of its range.
@@ -626,6 +628,20 @@ pub(crate) struct BundlePlan {
     /// Its views: `(descriptor of the range, raw_shift_idx_or_ff, table root
     /// parameter, table entry index, encoded_shape)`.
     pub(crate) entries: Vec<(u8, u8, u8, u32, u8)>,
+}
+
+fn sequential_registers(first: u8, count: u8, registers: impl ExactSizeIterator<Item = u8>) -> bool {
+    registers.len() == usize::from(count)
+        && registers.enumerate().all(|(i, reg)| first.checked_add(i as u8) == Some(reg))
+}
+
+#[test]
+fn sequential_registers_require_full_ordered_coverage() {
+    assert!(sequential_registers(4, 3, [4, 5, 6].into_iter()));
+    assert!(!sequential_registers(4, 3, [4, 6].into_iter()));
+    assert!(!sequential_registers(4, 3, [4, 6, 5].into_iter()));
+    assert!(!sequential_registers(4, 3, [4, 5, 5].into_iter()));
+    assert!(!sequential_registers(255, 2, [255, 0].into_iter()));
 }
 
 /// The range flags of promoted table SRVs of `shapes` (DXIL shapes, the
@@ -1330,6 +1346,7 @@ impl HostPipeline {
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_bundle = Some(BundlePlan {
+                    sequential: sequential_registers(first_reg, count, bundled.iter().map(|e| e.0)),
                     param: params.len() as u32,
                     count,
                     entries: bundled
@@ -1438,6 +1455,7 @@ impl HostPipeline {
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_uav_bundle = Some(BundlePlan {
+                    sequential: sequential_registers(first_u, count, t.promoted_table_uavs.iter().map(|e| e.0)),
                     param: params.len() as u32,
                     count,
                     entries: t

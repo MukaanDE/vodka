@@ -30,6 +30,36 @@ use crate::tablefill::Described;
 
 mod water;
 
+// Vec<u32> and borrowed [u32] keys hash their words as bytes. Mix once
+// per slot in this list-local cache. Equality still checks every slot
+// and both heap tag words. No shader or disk cache hashes are affected.
+mod bundle_hash {
+    use crate::descriptor::stage::KeyHasher;
+    use std::hash::Hasher;
+
+    #[derive(Default)]
+    pub(super) struct BundleHasher(KeyHasher);
+
+    impl Hasher for BundleHasher {
+        fn finish(&self) -> u64 { self.0.finish() }
+
+        fn write(&mut self, bytes: &[u8]) {
+            let mut words = bytes.chunks_exact(4);
+            for word in &mut words {
+                self.0.write_u32(u32::from_ne_bytes(word.try_into().unwrap()));
+            }
+            self.0.write(words.remainder());
+        }
+
+        fn write_usize(&mut self, value: usize) { self.0.write_usize(value); }
+        fn write_u32(&mut self, value: u32) { self.0.write_u32(value); }
+    }
+}
+
+type BundleCache = std::collections::HashMap<
+    Vec<u32>, u32, std::hash::BuildHasherDefault<bundle_hash::BundleHasher>,
+>;
+
 /// A missing copy may have a defined fallback. A refused upload must
 /// instead drop the bind so the next draw can retry it.
 type Lookup<T> = Result<Option<T>, UploadUnavailable>;
@@ -757,7 +787,9 @@ pub(crate) struct State {
     /// source slots of a bundle's views in order, then the heap's key, to
     /// the first of the consecutive dynamic slots they were copied to.
     /// Emptied when the state's dynamic slots are given back (a reset).
-    bundle_cache: crate::host::FastMap<Vec<u32>, u32>,
+    bundle_cache: BundleCache,
+    bundle_max_key_len: usize,
+    bundle_spares: Vec<Vec<u32>>,
     /// The dynamic slots bundles are cut from ([`State::bundle_run`]).
     bundle_slots: SingleSlots,
     /// A bundle's source slots, while it is bound.
@@ -1707,7 +1739,8 @@ impl State {
         self.table_srv_cache_key = Default::default();
         self.table_srv_slot_cache.clear();
         self.null_shape_slots.clear();
-        self.bundle_cache.clear();
+        recycle_bundle_keys(&mut self.bundle_cache, &mut self.bundle_spares);
+        self.bundle_max_key_len = 0;
         self.bundle_slots = SingleSlots::default();
         self.last_list_view = (0, 0, 0);
         self.place_slab.clear();
@@ -1952,8 +1985,25 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 
 #[derive(Default)]
 struct BuiltPool {
-    items: Vec<Box<Built>>,
+    items: Vec<(Box<Built>, usize)>,
     bytes: usize,
+}
+
+fn recycle_bundle_keys(cache: &mut BundleCache, spares: &mut Vec<Vec<u32>>) {
+    // Keep at most 4 KiB of key payload per state. Never reuse descriptor IDs.
+    if spares.len() < 16 && !cache.is_empty() {
+        for (mut key, _) in cache.drain() {
+            if key.capacity() <= 64 {
+                key.clear();
+                spares.push(key);
+                if spares.len() == 16 {
+                    break;
+                }
+            }
+        }
+    } else {
+        cache.clear();
+    }
 }
 
 impl BuiltPool {
@@ -1962,14 +2012,14 @@ impl BuiltPool {
         let bytes = b.retained_bytes();
         if self.items.len() < BUILT_POOL_MOST && self.bytes.saturating_add(bytes) <= BUILT_POOL_BUDGET_BYTES {
             self.bytes += bytes;
-            self.items.push(b);
+            self.items.push((b, bytes));
         }
     }
 
     fn take(&mut self) -> Box<Built> {
         match self.items.pop() {
-            Some(b) => {
-                self.bytes = self.bytes.saturating_sub(b.retained_bytes());
+            Some((b, bytes)) => {
+                self.bytes = self.bytes.saturating_sub(bytes);
                 b
             }
             None => Box::default(),
@@ -3830,6 +3880,8 @@ impl State {
             table_srv_slot_cache,
             null_shape_slots,
             bundle_cache,
+            bundle_max_key_len,
+            bundle_spares,
             bundle_slots,
             bundle_scratch,
         } = self;
@@ -3928,7 +3980,8 @@ impl State {
         *table_srv_cache_key = Default::default();
         table_srv_slot_cache.clear();
         null_shape_slots.clear();
-        bundle_cache.clear();
+        recycle_bundle_keys(bundle_cache, bundle_spares);
+        *bundle_max_key_len = 0;
         *bundle_slots = SingleSlots::default();
         bundle_scratch.clear();
     }
@@ -7759,7 +7812,11 @@ impl State {
         let count = usize::from(bundle.count);
         let mut slots = std::mem::take(&mut self.bundle_scratch);
         slots.clear();
-        slots.resize(count, u32::MAX);
+        // Include both heap tag words so a miss needs no second allocation.
+        slots.reserve(count + 2);
+        if !bundle.sequential {
+            slots.resize(count, u32::MAX);
+        }
         let mut all = true;
         for &(at, shift_idx, table_slot, entry, encoded_shape) in &bundle.entries {
             let found = self.promoted_table_view_slot(
@@ -7774,9 +7831,17 @@ impl State {
                 encoded_shape,
                 kind,
             );
-            match (found, slots.get_mut(usize::from(at))) {
-                (Some((slot, bias)), Some(to)) => {
-                    *to = slot;
+            match found {
+                Some((slot, bias)) => {
+                    if bundle.sequential {
+                        debug_assert_eq!(slots.len(), usize::from(at));
+                        slots.push(slot);
+                    } else if let Some(to) = slots.get_mut(usize::from(at)) {
+                        *to = slot;
+                    } else {
+                        all = false;
+                        break;
+                    }
                     if shift_idx != 0xFF {
                         *shifts_out |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
                     }
@@ -7825,7 +7890,7 @@ impl State {
             // (including holes). Bound the scan even after a busy list.
             static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let cached = self.bundle_cache.get(slots.as_slice()).copied().or_else(|| {
-                if count == 0 || self.bundle_cache.capacity() > 32
+                if slots.len() >= self.bundle_max_key_len || count == 0 || self.bundle_cache.capacity() > 32
                     || !*SUBRANGES.get_or_init(|| opt_flag("LARP_BUNDLE_SUBRANGES"))
                 {
                     return None;
@@ -7848,7 +7913,15 @@ impl State {
                     host.copy_bundle(first, &slots[..count]);
                     inc_promoted_more(BUNDLE_MADE, 1);
                     inc_promoted_more(BUNDLE_VIEWS, count as u64);
-                    self.bundle_cache.insert(slots.clone(), first);
+                    // Transfer ownership only for small keys. Keep large scratch
+                    // allocations out of the cache when the next table is tiny.
+                    let key = if slots.capacity() <= 64 {
+                        std::mem::replace(&mut slots, self.bundle_spares.pop().unwrap_or_default())
+                    } else {
+                        slots.clone()
+                    };
+                    self.bundle_max_key_len = self.bundle_max_key_len.max(key.len());
+                    self.bundle_cache.insert(key, first);
                     first
                 }),
             }
@@ -11281,6 +11354,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundle_keys_match_borrowed_slots_and_distinguish_tags() {
+        let mut cache = BundleCache::default();
+        for n in 0..=255u32 {
+            for tag in [0, 0x8000_0000u32] {
+                let key = (0..n).chain([0x1234, tag]).collect::<Vec<_>>();
+                assert!(cache.insert(key, n | tag).is_none());
+            }
+        }
+        for n in 0..=255u32 {
+            for tag in [0, 0x8000_0000u32] {
+                let mut key = (0..n).chain([0x1234, tag]).collect::<Vec<_>>();
+                assert_eq!(cache.get(key.as_slice()).copied(), Some(n | tag));
+                key[n as usize] ^= 1;
+                assert!(!cache.contains_key(key.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_recycling_discards_old_bindings_and_limits_storage() {
+        let mut state = State::default();
+        state.bundle_max_key_len = 512;
+        for i in 0..40 {
+            state.bundle_cache.insert(vec![i, 1, 2], i);
+        }
+        state.bundle_cache.insert(vec![3; 512], 42);
+        state.clear();
+        assert_eq!(state.bundle_max_key_len, 0);
+        assert!(state.bundle_cache.is_empty());
+        assert_eq!(state.bundle_spares.len(), 16);
+        assert!(state.bundle_spares.iter().all(|v| v.is_empty() && v.capacity() <= 64));
+        state.bundle_cache.insert(vec![5, 1, 2], 99);
+        state.clear();
+        assert!(state.bundle_cache.is_empty());
+    }
+
+    #[test]
+    fn persistent_recycle_across_previous_dense_boundary() {
+        let mut state = State::default();
+        for generation in 1..=64u32 {
+            for i in [0, 97, 255, 256, 4096] {
+                assert!(state.built_mut_opt(false, At::Persistent(i)).is_none());
+                state.built_mut(false, At::Persistent(i)).words.push(generation);
+            }
+            for i in [0, 97, 255, 256, 4096] {
+                assert_eq!(state.built_ref(false, At::Persistent(i)).words.as_slice(), &[generation]);
+            }
+            state.clear();
+        }
+    }
+
+    #[test]
     fn promoted_texture_write_refreshes_only_texture_readiness_and_keeps_both_slots() {
         let mut state = State::default();
         let buffer = (7, 3, 1, 11);
@@ -12700,7 +12825,7 @@ mod lasts_tests {
 
         assert!(pool.len() <= BUILT_POOL_MOST);
         assert!(pool.bytes() <= BUILT_POOL_BUDGET_BYTES);
-        let actual: usize = pool.items.iter().map(|b| b.retained_bytes()).sum();
+        let actual: usize = pool.items.iter().map(|(b, _)| b.retained_bytes()).sum();
         assert_eq!(pool.bytes(), actual);
 
         while pool.len() > 0 {
